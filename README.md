@@ -1,28 +1,34 @@
 # Verde Benchmark — crônica de um OSU sobre k3s em notebooks por Wi-Fi
 
-Este repositório documenta a tentativa de rodar o **OSU Micro-Benchmarks** (`osu_latency` e `osu_bw`) sobre MPICH TCP em um cluster k3s caseiro (projeto *Verde*: notebooks ligados por Wi-Fi), como passo prévio para comparar com uma implementação equivalente em [Estrove](https://estrove.com/pt/language).
+Este repositório documenta a tentativa de rodar o **OSU Micro-Benchmarks** (`osu_latency` e `osu_bw`) sobre MPICH TCP em um cluster k3s caseiro (projeto *Verde*: notebooks ligados por Wi-Fi, enxergando-se via Tailscale), como passo prévio para comparar com uma implementação equivalente em [Estrove](https://estrove.com/pt/language).
 
-Aqui não há "resultado de supercomputador". Há um **diário de obstáculos** — a maioria operacionais, cada um pequeno, todos entrando no caminho.
+Aqui não há "resultado de supercomputador". Há um **diário de obstáculos** — a maioria operacionais, cada um pequeno, todos entrando no caminho. E, no fim, duas rodadas com 10 repetições cada uma, para dois cenários de rede (`hostNetwork` e rede de pod).
 
 ## O que ficou pronto
 
 - **[`PLANO-ACAO.md`](PLANO-ACAO.md)** — plano completo em 12 fases (protocolo, inventário, transporte, baseline OSU, modelo de execução, toolchain Estrove, FFI, benchmark, testes, execução comparativa, controle de heterogeneidade, análise).
 - **[`images/osu/Dockerfile`](images/osu/Dockerfile)** — imagem reprodutível com MPICH 4.2.3 + OSU 7.4 compilados do fonte, sshd configurado para bootstrap do Hydra.
   Publicada em `docker.io/srmarinho/verde-benchmark:osu-mpich-4.2.3` (`sha256:4c0abaa…6221a`).
-- **[`k8s/osu-podnet.yaml`](k8s/osu-podnet.yaml)** — Job + StatefulSet para o cenário *rede de pod* (CNI overlay). Funciona ponta a ponta.
-- **[`k8s/osu-hostnet.yaml`](k8s/osu-hostnet.yaml)** — espelho para *hostNetwork*. **Ainda não funciona:** precisa rebuild da imagem com sshd em porta não-22 (ver problema #3).
-- **[`results/osu-podnet/`](results/osu-podnet)** — logs crus, CSV normalizado, estatísticas e relatório ([`RELATORIO.md`](results/osu-podnet/RELATORIO.md)).
+- **[`k8s/osu-podnet.yaml`](k8s/osu-podnet.yaml)** — Job + StatefulSet para o cenário *rede de pod* (CNI do k3s).
+- **[`k8s/osu-podnet-bw-retry.yaml`](k8s/osu-podnet-bw-retry.yaml)** — retry do `osu_bw` com teto em 32 KB, `bash + pipefail`, e `timeout` em cada `mpiexec` (a rodada original travava, ver problema #9).
+- **[`k8s/osu-hostnet.yaml`](k8s/osu-hostnet.yaml)** — cenário *hostNetwork* sem rebuild: sshd em porta 2222 e `~/.ssh/config` com `Port 2222` escrito pelo initContainer.
+- **[`results/RELATORIO.md`](results/RELATORIO.md)** — relatório comparativo com estatísticas (mediana, p5/p95/p99, IQR) para os dois cenários.
+- **[`results/results-all.csv`](results/results-all.csv)** / **[`stats-all.csv`](results/stats-all.csv)** — CSV longo por iteração e estatísticas agregadas.
 
 ## O que foi medido
 
-Uma rodada de **OSU rede de pod** em dois nós distintos (`verde002` e `verde007`), com transporte MPICH/TCP sobre Wi-Fi.
+Duas rodadas completas, mesmos binários (mesmo digest de imagem), mesmo MPICH, mesmas convenções de iteração/warmup:
 
-| Benchmark     | Reps completas | Faixa de tamanhos        |
-|---------------|---------------:|--------------------------|
-| `osu_latency` |        10 / 10 | 1 B – 1 MiB              |
-| `osu_bw`      |         0 / 10 | 1 B – 32 KB (1 rep parcial) |
+| Cenário       | Rede                              | Nós                    | `osu_latency` | `osu_bw`         |
+|---------------|-----------------------------------|------------------------|--------------:|-----------------:|
+| `osu-podnet`  | Rede de pod (CNI do k3s + VXLAN)  | verde002 ↔ verde007/003 | 10/10, 1 B–1 MiB | 10/10, 1 B–32 KB |
+| `osu-hostnet` | `hostNetwork` (sem CNI)           | verde002 ↔ verde003    | 10/10, 1 B–1 MiB | 10/10, 1 B–32 KB |
 
-Latência mediana sobe de ~2 ms (mensagens pequenas) para ~148 ms (1 MiB). Banda não gerou dado válido (ver problema #8). Números completos em [`results/osu-podnet/RELATORIO.md`](results/osu-podnet/RELATORIO.md).
+Observações que mudam a leitura dos números:
+
+- Os IPs de host (`100.x.x.x`) são Tailscale — ou seja, o cenário `hostNetwork` **ainda passa por um overlay** (WireGuard), só não o do CNI. A diferença medida entre os dois cenários é o custo adicional do VXLAN do flannel por cima do Tailscale, não o custo total de todos os overlays.
+- Teto do `osu_bw` em 32 KB foi uma decisão de projeto — acima disso o provider `tcp` do libfabric aborta com `OFI poll failed` durante `MPI_Waitall` (ver problema #8). Foi o mesmo teto para os dois cenários.
+- Números completos em [`results/RELATORIO.md`](results/RELATORIO.md). Resumo: banda satura em ~7 MB/s nos dois cenários; latência de meia-viagem mediana vai de ~2 ms (pequenas) a ~150 ms (1 MiB) no pod e ~125 ms no host.
 
 ## Os problemas que apareceram, na ordem em que apareceram
 
@@ -44,7 +50,7 @@ Como `hostNetwork` compartilha o namespace de rede do host, o `sshd` do containe
 Bind to port 22 on 0.0.0.0 failed: Address already in use.
 ```
 
-Correção exige rebuild da imagem com sshd em porta alternativa (p.ex. 2222) **e** configuração do cliente SSH para usar essa porta no FQDN dos workers. Por enquanto, o cenário hostNetwork está pendente — pivotei para o cenário rede de pod, que não tem esse conflito.
+**Resolvido sem rebuild**: o sshd do container passa a rodar com `-p 2222` via `command` do k8s. O initContainer (que já estava copiando as chaves) também escreve `/root/.ssh/config` com `Port 2222`, para o cliente SSH do launcher saber qual porta usar. A imagem fica a mesma — só o YAML muda. `k8s/osu-hostnet.yaml` está completo e passou nos 20 reps.
 
 ### 4. Secret volume monta `/root/.ssh` como `drwxrwxrwt`
 
@@ -110,11 +116,29 @@ Resultado prático: 9 reps de `osu_bw` nunca rodaram. Para a próxima rodada: `s
 
 `kubectl wait` com timeout atingido retornou exit code 0 em vez de 1, mascarando o fato de que o Job continuava `Running`. Levei um ciclo de checagem para notar que o pod ainda estava ativo.
 
+### 11. `/bin/sh` da imagem é `dash`, não suporta `-o pipefail`
+
+Ao tentar deixar o novo `run.sh` robusto contra `mpiexec` travado, coloquei `set -euo pipefail`. O container quebrou no primeiro `set`:
+
+```
+/etc/osu/run.sh: 2: set: Illegal option -o pipefail
+```
+
+Debian 12 slim usa `dash` como `/bin/sh`. Corrigido com `#!/usr/bin/env bash` e `command: ["/usr/bin/bash", "/etc/osu/run.sh"]`. Mais `timeout --signal=KILL --kill-after=10s 180s mpiexec ... || echo "rep $REP teve exit != 0; continuando"` em cada `mpiexec`, para que um rep travado não pare o loop.
+
+### 12. StatefulSet com pod zumbi: DNS por pod não resolve até recreate forçado
+
+Entre a rodada inicial e o retry do bw, o pod `worker-pod-1` ficou vivo mas sumiu do `Endpoints` do Service headless (só worker-pod-0 estava no `Endpoints`). O `getent hosts worker-pod-1.osu-workers-pod` retornava NXDOMAIN enquanto `worker-pod-0.osu-workers-pod` resolvia. O EndpointSlice tinha os dois IPs, mas o `Endpoints` legacy não — provável dessincronia entre controllers do k3s. `kubectl delete pod worker-pod-1 --force --grace-period=0` recriou o pod em outro nó e o DNS voltou. Lição: em iterações rápidas de StatefulSet, vale rodar um `kubectl get endpoints` antes de culpar o cliente SSH.
+
+### 13. Tailscale é overlay invisível: `hostNetwork` não é "sem overlay"
+
+Isso só ficou claro ao olhar os IPs do cluster depois da rodada do hostnet: todos os nós do Verde se falam por `100.x.x.x`, que é a faixa CGNAT do **Tailscale**. Então o cenário `hostNetwork` elimina o VXLAN do flannel do k3s, mas o tráfego continua passando por um túnel WireGuard do Tailscale antes de chegar ao Wi-Fi. Isso **não é um bug**, mas muda a leitura dos números: a diferença entre os dois cenários não é "sem overlay vs com overlay", é "só Tailscale vs Tailscale + VXLAN". A conclusão final precisa dizer isso explicitamente.
+
 ## O que **não** foi testado
 
-- Cenário **OSU hostNetwork** (depende do rebuild da imagem com sshd em outra porta — ver problema #3).
 - **Estrove** — fases 5 a 7 do plano. Nem começou. É o próximo marco.
-- Comparação pareada OSU × Estrove — depende de todos os anteriores.
+- Comparação pareada OSU × Estrove — depende do anterior.
+- Banda acima de 32 KB — depende de provider MPI mais tolerante (ex.: `FI_PROVIDER=sockets`, rebuild com `ch3:nemesis:tcp`) e/ou de link menos ruidoso.
 
 ## Reproduzir a rodada de rede de pod
 

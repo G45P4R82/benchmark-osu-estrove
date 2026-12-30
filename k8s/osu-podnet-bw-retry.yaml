@@ -1,0 +1,121 @@
+# Retry do osu_bw no cenario rede de pod, com teto em 32 KB (faixa estavel
+# no link Wi-Fi do Verde; acima disso o provider tcp do libfabric dava
+# OFI poll failed no MPI_Waitall, ver RELATORIO.md).
+#
+# Mudancas em relacao ao osu-podnet.yaml original:
+#   - teto de tamanho em 32768 B
+#   - `timeout 180s` em cada mpiexec para nao travar o loop se abortar
+#   - `set -o pipefail` para o shell detectar erros dentro do pipe tee
+#   - so osu_bw (latencia ja tem 10 reps completas).
+#
+# Reutiliza o Service osu-workers-pod e o StatefulSet worker-pod ja
+# criados pelo osu-podnet.yaml.
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: osu-config-bw
+  namespace: bench-osu
+data:
+  hostfile: |
+    worker-pod-0.osu-workers-pod
+    worker-pod-1.osu-workers-pod
+  run.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    export MPIR_CVAR_CH4_OFI_ENABLE_SHM_SEND=0
+    export MPICH_CH4_NM_PROVIDER=tcp
+    export HYDRA_LAUNCHER=ssh
+
+    RESULTS=/results
+    mkdir -p "$RESULTS"
+    RUN_ID=$(date -u +%Y%m%dT%H%M%SZ)
+    LOG="$RESULTS/$RUN_ID.log"
+
+    echo "run_id=$RUN_ID network_mode=pod benchmark=osu_bw_retry teto=32768" | tee -a "$LOG"
+
+    for h in worker-pod-0.osu-workers-pod worker-pod-1.osu-workers-pod; do
+      i=0
+      until ssh -o StrictHostKeyChecking=no -o ConnectTimeout=2 "$h" true; do
+        i=$((i+1))
+        [ "$i" -gt 600 ] && { echo "worker $h nao respondeu em 600s" >&2; exit 1; }
+        sleep 1
+      done
+      echo "worker $h online" | tee -a "$LOG"
+    done
+
+    OSU=/opt/osu/libexec/osu-micro-benchmarks/mpi/pt2pt
+
+    for REP in 1 2 3 4 5 6 7 8 9 10; do
+      echo "=== osu_bw rep=$REP ===" | tee -a "$LOG"
+      OUTFILE="$RESULTS/osu_bw-${RUN_ID}-rep${REP}.out"
+      # timeout evita que um mpiexec travado pare o loop; o loop usa
+      # `|| true` para que o pipefail nao aborte o script inteiro.
+      ( timeout --signal=KILL --kill-after=10s 180s \
+          mpiexec -launcher ssh -hostfile /etc/osu/hostfile -n 2 \
+          "$OSU/osu_bw" -i 100 -x 10 -m 1:32768 \
+          2>&1 | tee "$OUTFILE" | tee -a "$LOG" \
+        ) || echo "rep $REP teve exit != 0; continuando" | tee -a "$LOG"
+    done
+
+    echo "done" | tee -a "$LOG"
+
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: osu-launcher-pod-bw
+  namespace: bench-osu
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: osu-launcher-pod
+    spec:
+      hostname: launcher
+      subdomain: osu-launcher-pod-svc
+      restartPolicy: Never
+      initContainers:
+        - name: setup-ssh
+          image: docker.io/srmarinho/verde-benchmark@sha256:4c0abaaf9ed1af6fad91dad6758d0d698ad7313efceb0519394b083548d6221a
+          command: ["sh", "-c"]
+          args:
+            - |
+              cp /mnt/mpi-ssh/id_ed25519 /mnt/mpi-ssh/id_ed25519.pub /mnt/mpi-ssh/authorized_keys /root/.ssh/
+              chmod 700 /root/.ssh
+              chmod 600 /root/.ssh/authorized_keys /root/.ssh/id_ed25519
+              chmod 644 /root/.ssh/id_ed25519.pub
+              chown -R root:root /root/.ssh
+          volumeMounts:
+            - name: ssh-secret
+              mountPath: /mnt/mpi-ssh
+            - name: ssh-dir
+              mountPath: /root/.ssh
+      containers:
+        - name: launcher
+          image: docker.io/srmarinho/verde-benchmark@sha256:4c0abaaf9ed1af6fad91dad6758d0d698ad7313efceb0519394b083548d6221a
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/bin/bash", "/etc/osu/run.sh"]
+          volumeMounts:
+            - name: ssh-dir
+              mountPath: /root/.ssh
+            - name: config
+              mountPath: /etc/osu
+              readOnly: true
+            - name: results
+              mountPath: /results
+      volumes:
+        - name: ssh-secret
+          secret:
+            secretName: mpi-ssh
+        - name: ssh-dir
+          emptyDir: {}
+        - name: config
+          configMap:
+            name: osu-config-bw
+            defaultMode: 0555
+        - name: results
+          emptyDir: {}
