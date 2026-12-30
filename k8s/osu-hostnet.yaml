@@ -1,0 +1,179 @@
+# Cenario: OSU hostNetwork
+# 2 workers (StatefulSet com sshd), 1 launcher (Job com mpiexec).
+# hostNetwork: true nos tres pods para evitar o overlay do k3s.
+#
+# Pre-requisitos manuais:
+#   kubectl create namespace bench-osu
+#   # gerar chaves SSH e empacotar num Secret:
+#   ssh-keygen -t ed25519 -f /tmp/mpi_id -N ''
+#   kubectl -n bench-osu create secret generic mpi-ssh \
+#     --from-file=id_ed25519=/tmp/mpi_id \
+#     --from-file=id_ed25519.pub=/tmp/mpi_id.pub \
+#     --from-file=authorized_keys=/tmp/mpi_id.pub
+#
+# Submissao:
+#   kubectl apply -f k8s/osu-hostnet.yaml
+#   kubectl -n bench-osu logs -f job/osu-launcher
+#
+# Imagem: docker.io/srmarinho/verde-benchmark:osu-mpich-4.2.3
+#   (ver images/osu/Dockerfile)
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: osu-config
+  namespace: bench-osu
+data:
+  hostfile: |
+    worker-0.osu-workers
+    worker-1.osu-workers
+  run.sh: |
+    #!/bin/sh
+    set -eu
+
+    # Forcar TCP, desabilitar shared memory (Fase 2 do plano).
+    export MPIR_CVAR_CH4_OFI_ENABLE_SHM_SEND=0
+    export MPICH_CH4_NM_PROVIDER=tcp
+    export HYDRA_LAUNCHER=ssh
+
+    RESULTS=/results
+    mkdir -p "$RESULTS"
+    RUN_ID=$(date -u +%Y%m%dT%H%M%SZ)
+    LOG="$RESULTS/$RUN_ID.log"
+
+    # Esperar sshd dos workers subir (ate 10 min; pull de imagem via Wi-Fi).
+    for h in worker-0.osu-workers worker-1.osu-workers; do
+      i=0
+      until ssh -o StrictHostKeyChecking=no -o ConnectTimeout=2 "$h" true; do
+        i=$((i+1))
+        [ "$i" -gt 600 ] && { echo "worker $h nao respondeu em 600s" >&2; exit 1; }
+        sleep 1
+      done
+      echo "worker $h online"
+    done
+
+    # Confirmar que ranks caem em nos distintos.
+    mpiexec -launcher ssh -hostfile /etc/osu/hostfile -n 2 \
+      sh -c 'echo rank=$PMI_RANK host=$(hostname) ip=$(hostname -i)' \
+      | tee -a "$LOG"
+
+    # Latencia e banda (ladder default do OSU, Fase 0 cita potencias de 2).
+    # Ajustar caminho conforme a imagem.
+    OSU=/opt/osu/libexec/osu-micro-benchmarks/mpi/pt2pt
+
+    for BENCH in osu_latency osu_bw; do
+      for REP in 1 2 3 4 5 6 7 8 9 10; do
+        echo "=== $BENCH rep=$REP ===" | tee -a "$LOG"
+        mpiexec -launcher ssh -hostfile /etc/osu/hostfile -n 2 \
+          "$OSU/$BENCH" -i 100 -x 10 -m 1:1048576 \
+          | tee -a "$RESULTS/${BENCH}-${RUN_ID}-rep${REP}.out" \
+          | tee -a "$LOG"
+      done
+    done
+
+    echo "done" >> "$LOG"
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: osu-workers
+  namespace: bench-osu
+spec:
+  clusterIP: None
+  selector:
+    app: osu-worker
+  ports:
+    - name: ssh
+      port: 22
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: worker
+  namespace: bench-osu
+spec:
+  serviceName: osu-workers
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: osu-worker
+  template:
+    metadata:
+      labels:
+        app: osu-worker
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      # Garantir que cada replica cai num no distinto.
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: osu-worker
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: sshd
+          # tag: osu-mpich-4.2.3
+          image: docker.io/srmarinho/verde-benchmark@sha256:4c0abaaf9ed1af6fad91dad6758d0d698ad7313efceb0519394b083548d6221a
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/sbin/sshd", "-D", "-e"]
+          volumeMounts:
+            - name: ssh
+              mountPath: /root/.ssh
+              readOnly: true
+            - name: results
+              mountPath: /results
+      volumes:
+        - name: ssh
+          secret:
+            secretName: mpi-ssh
+            defaultMode: 0400
+        - name: results
+          emptyDir: {}
+
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: osu-launcher
+  namespace: bench-osu
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      # Launcher pode cair em qualquer no; nao precisa igualar workers.
+      containers:
+        - name: launcher
+          # tag: osu-mpich-4.2.3
+          image: docker.io/srmarinho/verde-benchmark@sha256:4c0abaaf9ed1af6fad91dad6758d0d698ad7313efceb0519394b083548d6221a
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "/etc/osu/run.sh"]
+          volumeMounts:
+            - name: ssh
+              mountPath: /root/.ssh
+              readOnly: true
+            - name: config
+              mountPath: /etc/osu
+              readOnly: true
+            - name: results
+              mountPath: /results
+      volumes:
+        - name: ssh
+          secret:
+            secretName: mpi-ssh
+            defaultMode: 0400
+        - name: config
+          configMap:
+            name: osu-config
+            defaultMode: 0555
+        - name: results
+          # Trocar por PVC quando houver storage persistente.
+          emptyDir: {}

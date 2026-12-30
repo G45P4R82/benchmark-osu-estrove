@@ -1,0 +1,26 @@
+
+# OSU MPI Bandwidth Test v7.4
+# Datatype: MPI_CHAR.
+# Size      Bandwidth (MB/s)
+1                       0.01
+2                       0.02
+4                       0.03
+8                       0.07
+16                      0.13
+32                      0.26
+64                      0.49
+128                     0.85
+256                     1.24
+512                     2.37
+1024                    2.87
+2048                    4.47
+4096                    5.51
+8192                    6.01
+16384                   6.06
+32768                   6.64
+Abort(405459087) on node 0: Fatal error in internal_Waitall: Other MPI error, error stack:
+internal_Waitall(69001).......: MPI_Waitall(count=64, array_of_requests=0x5664ed045a20, array_of_statuses=0x5664ed040c00) failed
+MPIR_Waitall(904).............: 
+MPIR_Waitall_state(805).......: 
+MPIDI_progress_test(134)......: 
+MPIDI_OFI_handle_cq_error(791): OFI poll failed (ofi_events.c:793:MPIDI_OFI_handle_cq_error:Input/output error)
